@@ -1,30 +1,29 @@
 # env-protector installer — Windows (PowerShell)
 #
-# Usage:
-#   .\install.ps1           # install
-#   .\install.ps1 -Remove   # uninstall
+# Piped install:   irm https://raw.githubusercontent.com/aeizaguerri/env-protector/main/install.ps1 | iex
+# Cloned install:  .\install.ps1
+# Uninstall:       .\install.ps1 -Remove
+#                  iex "& { $(irm https://raw.githubusercontent.com/aeizaguerri/env-protector/main/install.ps1) } -Remove"
 
 param([switch]$Remove)
 
 if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
-    Write-Error "python is required but not found."
+    Write-Error "python is required for installation but not found."
     exit 1
 }
 
-# Forward-slash paths — Python and bash both understand them on Windows
-$SourceHook = (Join-Path $PSScriptRoot "hook.sh") -replace '\\', '/'
-$DestHook   = ($env:USERPROFILE -replace '\\', '/') + "/.claude/hooks/hook.sh"
-$Settings   = ($env:USERPROFILE -replace '\\', '/') + "/.claude/settings.json"
-
-# ── Python logic (same as install.sh) ───────────────────────────────────────
+$repoUrl        = "https://raw.githubusercontent.com/aeizaguerri/env-protector/main"
+$destHook       = ($env:USERPROFILE -replace '\\', '/') + "/.claude/hooks/hook.sh"
+$destHookNative = "$env:USERPROFILE\.claude\hooks\hook.sh"
+$settings       = ($env:USERPROFILE -replace '\\', '/') + "/.claude/settings.json"
+$utf8NoBom      = [System.Text.UTF8Encoding]::new($false)
 
 $pyCode = @'
 import json, sys, os, shutil
 
-source_hook   = sys.argv[1]
-dest_hook     = sys.argv[2]
-settings_path = sys.argv[3]
-action        = sys.argv[4] if len(sys.argv) > 4 else ""
+dest_hook     = sys.argv[1]
+settings_path = sys.argv[2]
+action        = sys.argv[3] if len(sys.argv) > 3 else ""
 hook_cmd      = f'bash "{dest_hook}"'
 matcher       = "Read"
 
@@ -42,25 +41,11 @@ def save(s):
 
 if action == "--remove":
     s = load()
-    changed = False
     for e in s.get("hooks", {}).get("PreToolUse", []):
         if e.get("matcher") == matcher:
-            before = len(e.get("hooks", []))
             e["hooks"] = [h for h in e["hooks"] if "hook.sh" not in h.get("command", "")]
-            if before != len(e["hooks"]): changed = True
-    if changed:
-        save(s)
-    native = dest_hook.replace("/", os.sep)
-    if os.path.exists(native):
-        os.remove(native)
-    print("env-protector removed.")
+    save(s)
     sys.exit(0)
-
-# Copy hook to ~/.claude/hooks/
-native_dest   = dest_hook.replace("/", os.sep)
-native_source = source_hook.replace("/", os.sep)
-os.makedirs(os.path.dirname(native_dest), exist_ok=True)
-shutil.copy2(native_source, native_dest)
 
 s   = load()
 pre = s.setdefault("hooks", {}).setdefault("PreToolUse", [])
@@ -73,29 +58,35 @@ for e in pre:
                 sys.exit(0)
         e.setdefault("hooks", []).append({"type": "command", "command": hook_cmd})
         save(s)
-        print("env-protector added to existing Read matcher.")
-        print(f"  Hook    : {dest_hook}")
-        print(f"  Command : {hook_cmd}")
+        print(f"env-protector installed.\n  Hook : {dest_hook}")
         sys.exit(0)
 
 pre.append({"matcher": matcher, "hooks": [{"type": "command", "command": hook_cmd}]})
 save(s)
-print("env-protector installed successfully.")
-print(f"  Hook    : {dest_hook}")
-print(f"  Command : {hook_cmd}")
-print(f"  Settings: {settings_path}")
+print(f"env-protector installed.\n  Hook     : {dest_hook}")
 '@
 
-# Write to a temp .py file (avoids stdin encoding issues on Windows)
 $tempPy = [System.IO.Path]::GetTempFileName() -replace '\.tmp$', '.py'
-$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 [System.IO.File]::WriteAllText($tempPy, $pyCode, $utf8NoBom)
 
 try {
     if ($Remove) {
-        python $tempPy $SourceHook $DestHook $Settings "--remove"
+        python $tempPy $destHook $settings "--remove"
+        if (Test-Path $destHookNative) { Remove-Item $destHookNative -Force }
+        Write-Host "env-protector removed."
     } else {
-        python $tempPy $SourceHook $DestHook $Settings
+        $hooksDir = Split-Path $destHookNative
+        if (-not (Test-Path $hooksDir)) { New-Item -ItemType Directory -Force -Path $hooksDir | Out-Null }
+
+        $localHook = if ($PSScriptRoot) { Join-Path $PSScriptRoot "hook.sh" } else { $null }
+        if ($localHook -and (Test-Path $localHook)) {
+            Copy-Item -Path $localHook -Destination $destHookNative -Force
+        } else {
+            Write-Host "Downloading hook.sh..."
+            Invoke-WebRequest -Uri "$repoUrl/hook.sh" -OutFile $destHookNative
+        }
+
+        python $tempPy $destHook $settings
     }
 } finally {
     Remove-Item $tempPy -Force -ErrorAction SilentlyContinue
