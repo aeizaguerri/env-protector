@@ -1,29 +1,77 @@
 #!/usr/bin/env bash
 # env-protector installer — Linux / macOS
 #
-# Usage:
-#   ./install.sh            # install
-#   ./install.sh --remove   # uninstall
+# Piped install:   curl -fsSL https://raw.githubusercontent.com/aeizaguerri/env-protector/main/install.sh | bash
+# Cloned install:  ./install.sh
+# Uninstall:       ./install.sh --remove
+#                  curl ... | bash -s -- --remove
 
 set -euo pipefail
+
+REPO_URL="https://raw.githubusercontent.com/aeizaguerri/env-protector/main"
+DEST_HOOK="$HOME/.claude/hooks/hook.sh"
+SETTINGS="$HOME/.claude/settings.json"
+DEST_HOOK_FWD="$DEST_HOOK"  # already forward-slashes on Unix
 
 if ! command -v python3 &>/dev/null; then
     echo "Error: python3 is required but not found." >&2
     exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SOURCE_HOOK="$SCRIPT_DIR/hook.sh"
-DEST_HOOK="$HOME/.claude/hooks/hook.sh"
-SETTINGS="$HOME/.claude/settings.json"
+# ── Remove ───────────────────────────────────────────────────────────────────
 
-python3 - "$SOURCE_HOOK" "$DEST_HOOK" "$SETTINGS" "${1:-}" <<'PYEOF'
-import json, sys, os, shutil
+if [[ "${1:-}" == "--remove" ]]; then
+    python3 - "$DEST_HOOK_FWD" "$SETTINGS" "--remove" <<'PYEOF'
+import json, sys, os
 
-source_hook   = sys.argv[1]
-dest_hook     = sys.argv[2]
-settings_path = sys.argv[3]
-action        = sys.argv[4] if len(sys.argv) > 4 else ""
+dest_hook     = sys.argv[1]
+settings_path = sys.argv[2]
+action        = sys.argv[3]
+matcher       = "Read"
+
+if os.path.exists(settings_path):
+    with open(settings_path, encoding="utf-8") as f:
+        s = json.load(f)
+    changed = False
+    for e in s.get("hooks", {}).get("PreToolUse", []):
+        if e.get("matcher") == matcher:
+            before = len(e.get("hooks", []))
+            e["hooks"] = [h for h in e["hooks"] if "hook.sh" not in h.get("command", "")]
+            if before != len(e["hooks"]): changed = True
+    if changed:
+        with open(settings_path, "w", encoding="utf-8") as f:
+            json.dump(s, f, indent=2)
+            f.write("\n")
+PYEOF
+    rm -f "$DEST_HOOK"
+    echo "env-protector removed."
+    exit 0
+fi
+
+# ── Install ──────────────────────────────────────────────────────────────────
+
+mkdir -p "$(dirname "$DEST_HOOK")"
+
+# Use local hook.sh if running from the cloned repo, otherwise download
+if [ -f "${BASH_SOURCE[0]:-/dev/null}" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [ -f "$SCRIPT_DIR/hook.sh" ]; then
+        cp "$SCRIPT_DIR/hook.sh" "$DEST_HOOK"
+    else
+        echo "Downloading hook.sh..."
+        curl -fsSL "$REPO_URL/hook.sh" -o "$DEST_HOOK"
+    fi
+else
+    echo "Downloading hook.sh..."
+    curl -fsSL "$REPO_URL/hook.sh" -o "$DEST_HOOK"
+fi
+chmod +x "$DEST_HOOK"
+
+python3 - "$DEST_HOOK_FWD" "$SETTINGS" <<'PYEOF'
+import json, sys, os
+
+dest_hook     = sys.argv[1]
+settings_path = sys.argv[2]
 hook_cmd      = f'bash "{dest_hook}"'
 matcher       = "Read"
 
@@ -39,27 +87,6 @@ def save(s):
         json.dump(s, f, indent=2)
         f.write("\n")
 
-if action == "--remove":
-    s = load()
-    changed = False
-    for e in s.get("hooks", {}).get("PreToolUse", []):
-        if e.get("matcher") == matcher:
-            before = len(e.get("hooks", []))
-            e["hooks"] = [h for h in e["hooks"] if "hook.sh" not in h.get("command", "")]
-            if before != len(e["hooks"]):
-                changed = True
-    if changed:
-        save(s)
-    if os.path.exists(dest_hook):
-        os.remove(dest_hook)
-    print("env-protector removed.")
-    sys.exit(0)
-
-# Copy hook to ~/.claude/hooks/
-os.makedirs(os.path.dirname(dest_hook), exist_ok=True)
-shutil.copy2(source_hook, dest_hook)
-os.chmod(dest_hook, 0o755)
-
 s   = load()
 pre = s.setdefault("hooks", {}).setdefault("PreToolUse", [])
 
@@ -71,15 +98,13 @@ for e in pre:
                 sys.exit(0)
         e.setdefault("hooks", []).append({"type": "command", "command": hook_cmd})
         save(s)
-        print("env-protector added to existing Read matcher.")
+        print(f"env-protector installed.")
         print(f"  Hook    : {dest_hook}")
-        print(f"  Command : {hook_cmd}")
         sys.exit(0)
 
 pre.append({"matcher": matcher, "hooks": [{"type": "command", "command": hook_cmd}]})
 save(s)
-print("env-protector installed successfully.")
+print(f"env-protector installed.")
 print(f"  Hook    : {dest_hook}")
-print(f"  Command : {hook_cmd}")
 print(f"  Settings: {settings_path}")
 PYEOF
